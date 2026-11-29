@@ -1,0 +1,228 @@
+id: main_pipeline
+namespace: lol.telemetry
+description: >
+  Phase 4 End-to-End League of Legends Match Telemetry Pipeline.
+  Orchestrates raw ingestion (Phase 2), cleaning & 3NF loading (Phase 3),
+  and post-load PostgreSQL data quality assertions on lol_network.
+
+inputs:
+  - id: simulate_failure
+    type: BOOL
+    defaults: false
+    description: "Demo 3 toggle: set true to run clean_and_load.py --test-fail and verify fail-fast halting."
+
+tasks:
+  - id: ingest_raw_data
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Task 1: Verify/fetch Zenodo snapshot CSVs and load untouched raw.* tables."
+    containerImage: lol-pipeline-python:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: lol_network
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_PASSWORD: "{{ envs.postgres_password }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      RAW_DATA_DIR: /app/data/raw
+      RAW_SCHEMA: raw
+      ZENODO_RECORD_ID: "8303397"
+      FORCE_DOWNLOAD: "false"
+    commands:
+      - cd /app && python scripts/ingest_data.py
+
+  - id: clean_and_load
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Task 2: Clean remakes/anomalies, normalize to 3NF, load public.* tables, and build analytical views."
+    containerImage: lol-pipeline-python:latest
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: lol_network
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: "{{ envs.postgres_user }}"
+      POSTGRES_PASSWORD: "{{ envs.postgres_password }}"
+      POSTGRES_DB: "{{ envs.postgres_db }}"
+      RAW_DATA_DIR: /app/data/raw
+    commands:
+      - "cd /app && python scripts/clean_and_load.py{% if inputs.simulate_failure %} --test-fail{% endif %}"
+
+  - id: run_quality_checks
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    description: "Task 3: Execute post-load SQL assertions from sql/quality_checks.sql and return the quality report."
+    url: "jdbc:postgresql://postgres:5432/{{ envs.postgres_db }}"
+    username: "{{ envs.postgres_user }}"
+    password: "{{ envs.postgres_password }}"
+    fetchType: FETCH
+    sql: |
+      CREATE OR REPLACE VIEW public.vw_data_quality_report AS
+      SELECT
+          1 AS check_id,
+          'PK_UNIQUENESS_MATCHES' AS check_name,
+          'matches.match_id has 0 duplicate or NULL keys' AS rule_description,
+          COUNT(*) - COUNT(DISTINCT match_id) + SUM(CASE WHEN match_id IS NULL THEN 1 ELSE 0 END) AS violations,
+          CASE
+              WHEN COUNT(*) > 0
+               AND (COUNT(*) - COUNT(DISTINCT match_id) + SUM(CASE WHEN match_id IS NULL THEN 1 ELSE 0 END)) = 0
+              THEN 'PASS' ELSE 'FAIL'
+          END AS status
+      FROM public.matches
+
+      UNION ALL
+
+      SELECT
+          2 AS check_id,
+          'COMPOSITE_KEY_UNIQUENESS_TEAM_STATS' AS check_name,
+          'team_stats (match_id, snapshot_time_pct, team_color) is 100% unique' AS rule_description,
+          COUNT(*) - COUNT(DISTINCT (match_id, snapshot_time_pct, team_color)) AS violations,
+          CASE
+              WHEN COUNT(*) > 0
+               AND (COUNT(*) - COUNT(DISTINCT (match_id, snapshot_time_pct, team_color))) = 0
+              THEN 'PASS' ELSE 'FAIL'
+          END AS status
+      FROM public.team_stats
+
+      UNION ALL
+
+      SELECT
+          3 AS check_id,
+          'FK_INTEGRITY_TEAM_STATS_TO_MATCHES' AS check_name,
+          'Every team_stats.match_id exists in matches.match_id' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.team_stats ts
+      LEFT JOIN public.matches m ON ts.match_id = m.match_id
+      WHERE m.match_id IS NULL
+
+      UNION ALL
+
+      SELECT
+          4 AS check_id,
+          'FK_INTEGRITY_OBJECTIVES_TO_MATCHES' AS check_name,
+          'Every objectives_control.match_id exists in matches.match_id' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.objectives_control oc
+      LEFT JOIN public.matches m ON oc.match_id = m.match_id
+      WHERE m.match_id IS NULL
+
+      UNION ALL
+
+      SELECT
+          5 AS check_id,
+          'NULL_THRESHOLD_CRITICAL_COLUMNS' AS check_name,
+          '0 NULL values in match_id, total_gold, snapshot_time_pct, team_color, win, first_blood' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.team_stats
+      WHERE match_id IS NULL
+         OR snapshot_time_pct IS NULL
+         OR team_color IS NULL
+         OR total_gold IS NULL
+         OR first_blood IS NULL
+         OR win IS NULL
+
+      UNION ALL
+
+      SELECT
+          6 AS check_id,
+          'VALID_RANGE_MATCH_DURATION' AS check_name,
+          'matches.full_time_ms >= 180000 (3.0 minutes minimum)' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.matches
+      WHERE full_time_ms < 180000 OR game_duration_min < 3.00
+
+      UNION ALL
+
+      SELECT
+          7 AS check_id,
+          'VALID_RANGE_TEAM_STATS_METRICS' AS check_name,
+          'total_gold >= 2500, champion_kills >= 0, towers_destroyed BETWEEN 0 AND 11' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.team_stats
+      WHERE total_gold < 2500
+         OR champion_kills < 0
+         OR towers_destroyed < 0
+         OR towers_destroyed > 11
+
+      UNION ALL
+
+      SELECT
+          8 AS check_id,
+          'VALID_RANGE_OBJECTIVES_METRICS' AS check_name,
+          'dragons_killed >= 0, barons_killed >= 0, heralds_killed >= 0' AS rule_description,
+          COUNT(*) AS violations,
+          CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END AS status
+      FROM public.objectives_control
+      WHERE dragons_killed < 0
+         OR barons_killed < 0
+         OR heralds_killed < 0
+
+      UNION ALL
+
+      SELECT
+          9 AS check_id,
+          'RAW_VS_CLEAN_ROW_COUNT_RECONCILIATION' AS check_name,
+          'clean_matches + raw_remakes == raw_total_matches AND fact_rows == clean_matches * 10' AS rule_description,
+          ABS(
+              (SELECT COUNT(*) FROM public.matches)
+              + (SELECT COUNT(*) FROM raw.full_data_100 WHERE "fullTimeMS" < 180000)
+              - (SELECT COUNT(*) FROM raw.full_data_100)
+          )
+          + ABS((SELECT COUNT(*) FROM public.team_stats) - (SELECT COUNT(*) * 10 FROM public.matches))
+          + ABS((SELECT COUNT(*) FROM public.objectives_control) - (SELECT COUNT(*) * 10 FROM public.matches)) AS violations,
+          CASE
+              WHEN (SELECT COUNT(*) FROM public.matches) > 0
+               AND (
+                  ABS(
+                      (SELECT COUNT(*) FROM public.matches)
+                      + (SELECT COUNT(*) FROM raw.full_data_100 WHERE "fullTimeMS" < 180000)
+                      - (SELECT COUNT(*) FROM raw.full_data_100)
+                  )
+                  + ABS((SELECT COUNT(*) FROM public.team_stats) - (SELECT COUNT(*) * 10 FROM public.matches))
+                  + ABS((SELECT COUNT(*) FROM public.objectives_control) - (SELECT COUNT(*) * 10 FROM public.matches))
+               ) = 0
+              THEN 'PASS' ELSE 'FAIL'
+          END AS status;
+
+      DO $$
+      DECLARE
+          failed_check RECORD;
+          failure_count INT := 0;
+      BEGIN
+          FOR failed_check IN
+              SELECT check_id, check_name, violations, rule_description
+              FROM public.vw_data_quality_report
+              WHERE status = 'FAIL'
+          LOOP
+              failure_count := failure_count + 1;
+              RAISE WARNING 'DATA QUALITY CHECK FAILED [#% - %]: % violations (%).',
+                  failed_check.check_id,
+                  failed_check.check_name,
+                  failed_check.violations,
+                  failed_check.rule_description;
+          END LOOP;
+
+          IF failure_count > 0 THEN
+              RAISE EXCEPTION 'POST-LOAD DATA QUALITY VALIDATION FAILED: % check(s) did not pass. Halting pipeline.', failure_count;
+          END IF;
+      END $$;
+
+      SELECT * FROM public.vw_data_quality_report ORDER BY check_id;
+
+errors:
+  - id: log_pipeline_failure
+    type: io.kestra.plugin.core.log.Log
+    level: ERROR
+    message: "Pipeline execution {{ execution.id }} failed in namespace {{ flow.namespace }}. Inspect task logs immediately."
+
+triggers:
+  - id: nightly_schedule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 2 * * *"
