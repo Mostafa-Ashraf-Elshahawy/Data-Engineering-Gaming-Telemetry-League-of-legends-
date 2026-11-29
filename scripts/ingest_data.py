@@ -279,19 +279,33 @@ def load_raw_csv_to_postgres(
     Store the extracted raw dataset intact (as-is, all 42 columns untouched)
     into the PostgreSQL raw schema using fast PostgreSQL COPY protocol.
     """
-    # 1. Create/replace the raw table structure matching the exact CSV columns as-is
-    df.head(0).to_sql(
-        name=table_name,
-        con=engine,
-        schema=raw_schema,
-        if_exists="replace",
-        index=False,
-    )
+    # 1. Ensure the raw table exists without dropping dependent views (idempotent reload)
+    with engine.begin() as conn:
+        table_exists = conn.execute(
+            text(
+                "SELECT EXISTS ("
+                "  SELECT 1 FROM information_schema.tables "
+                "  WHERE table_schema = :schema AND table_name = :table"
+                ")"
+            ),
+            {"schema": raw_schema, "table": table_name},
+        ).scalar()
 
-    # 2. Stream untouched raw CSV rows directly into the raw table via COPY
+        if not table_exists:
+            df.head(0).to_sql(
+                name=table_name,
+                con=conn,
+                schema=raw_schema,
+                if_exists="fail",
+                index=False,
+            )
+
+    # 2. Atomically truncate existing raw rows and stream untouched CSV rows via COPY
     raw_conn = engine.raw_connection()
     try:
         with raw_conn.cursor() as cursor:
+            if table_exists:
+                cursor.execute(f'TRUNCATE TABLE "{raw_schema}"."{table_name}";')
             with open(file_path, "r", encoding="utf-8") as csv_file:
                 copy_sql = (
                     f'COPY "{raw_schema}"."{table_name}" '

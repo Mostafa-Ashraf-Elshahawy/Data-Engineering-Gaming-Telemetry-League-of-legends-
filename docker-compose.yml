@@ -36,6 +36,7 @@ services:
       - lol_network
 
   ingestion:
+    image: lol-pipeline-python:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -62,9 +63,65 @@ services:
     networks:
       - lol_network
 
+  kestra:
+    image: kestra/kestra:latest-slim
+    container_name: lol_kestra
+    restart: unless-stopped
+    user: "root"
+    command: server standalone
+    ports:
+      - "8085:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/kestra-wd:/tmp/kestra-wd
+      - ./flows:/app/flows
+      - kestra_storage:/app/storage
+      - kestra_plugins:/app/plugins
+    environment:
+      KESTRA_PLUGINS_AUTO_INSTALL_ENABLED: "true"
+      ENV_POSTGRES_USER: ${POSTGRES_USER}
+      ENV_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ENV_POSTGRES_DB: ${POSTGRES_DB}
+      KESTRA_CONFIGURATION: |
+        datasources:
+          h2:
+            url: jdbc:h2:file:/app/storage/h2/kestra;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+            driverClassName: org.h2.Driver
+            username: sa
+            password: ""
+        kestra:
+          server:
+            basic-auth:
+              username: "${KESTRA_USER:-admin@kestra.io}"
+              password: "${KESTRA_PASSWORD:-Admin1234!}"
+          repository:
+            type: h2
+          queue:
+            type: h2
+          storage:
+            type: local
+            local:
+              base-path: "/app/storage"
+          tasks:
+            tmp-dir:
+              path: "/tmp/kestra-wd/tmp"
+          plugins:
+            configurations:
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - lol_network
+
 volumes:
   postgres_data:
+  kestra_storage:
+  kestra_plugins:
 
 networks:
   lol_network:
+    name: lol_network
     driver: bridge
